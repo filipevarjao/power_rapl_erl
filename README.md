@@ -1,68 +1,117 @@
 ### Energy Profiling for Erlang and Elixir
 
-`power_rapl_erl` measures the energy consumed by the whole CPU package while an
-Erlang or Elixir function runs. It reads Intel's RAPL (Running Average Power
-Limit) counters through a NIF.
+`power_rapl_erl` measures the energy a piece of Erlang or Elixir code uses,
+and splits it across the functions it ran. It reads the CPU's own energy
+counters: RAPL on Intel and AMD under Linux, IOReport on Apple Silicon.
 
 ### Requirements
 
-- Erlang/OTP 27 or newer (tested against OTP 29.1.2).
+- Erlang/OTP 27 or newer (tested on OTP 29.1.2) and rebar3 3.24 or newer.
 - A C compiler and `make`.
-- **Linux** on an Intel CPU (or a recent AMD CPU through powercap) to get readings.
-  On macOS the project builds and loads, but `rapl_nif:read_rapl/0` returns
-  `{error, unsupported_platform}` because macOS has no RAPL interface for
-  user programs.
+- One of:
+
+| Platform                 | Source     | Needs                                              |
+|--------------------------|------------|----------------------------------------------------|
+| Linux, Intel or AMD      | `powercap` | read access to `energy_uj`: run the setup script once |
+| Linux, Intel or AMD      | `perf`     | `kernel.perf_event_paranoid` <= 0, or `CAP_PERFMON` |
+| Linux, Intel or AMD      | `msr`      | root or `CAP_SYS_RAWIO`, and `modprobe msr`        |
+| macOS, Apple Silicon     | `ioreport` | nothing                                            |
+
+Sources are tried top to bottom and the first one that works is used.
+Intel Macs, virtual machines and most containers expose no energy counters:
+you get an error that says so, never a crash.
+
+### Run without root on Linux
+
+Linux makes the energy counters root-only, because fine-grained energy
+readings can leak data from other processes (CVE-2020-8694, "Platypus").
+Rather than running the BEAM as root, grant a group read access once:
+
+    $ sudo scripts/linux-grant-energy-access.sh     # creates group "power", adds you
+    $ newgrp power                                  # or log out and back in
+
+It installs a udev rule, so the permission comes back after every reboot.
+`--remove` undoes it. Only add users you trust to the group.
+
+`/dev/cpu/*/msr` cannot be opened up the same way: the kernel checks
+`CAP_SYS_RAWIO` whatever the file's mode, and giving that to `beam.smp`
+would hand the whole VM raw hardware access. powercap reads the same RAPL
+registers through the kernel, so it is the one to open up.
 
 ### Build
-
-With [rebar3](https://rebar3.org):
 
     $ rebar3 compile
     $ rebar3 shell
 
-Without rebar3, using only `erl`, `erlc` and `make`:
+or, without rebar3:
 
     $ make
     $ make shell        # same as: erl -pa ebin
 
-Both build the NIF into `priv/power_rapl_erl.so` and the modules into `ebin`
-(or `_build/` with rebar3).
+### Measure one call
 
-### Access to the energy counters (Linux)
+    1> power_rapl_erl:measure(fibonacci, fib, [30]).
+    {ok,#{result => 832040, time_us => 21854, source => powercap,
+          domains => #{package => 0.41, core => 0.33, uncore => 0.0,
+                       dram => 0.02, psys => 0.66},
+          energy_joules => 0.41}}
 
-The NIF tries two sources, in this order:
+The counters are read once before and once after the whole call, so every
+recursive call, every clause and every helper it runs, and every process
+it spawns and waits for, is counted exactly once. If the call raises, the
+reading is kept and the exception is returned as `raised => {Class, Reason}`.
 
-1. **powercap** – `/sys/class/powercap/intel-rapl:0/energy_uj`. Available on
-   most modern kernels. Since Linux 5.10 the file is readable only by root; to
-   allow your user to read it:
+`energy_joules` is the CPU package on x86 and the sum of CPU, GPU, ANE and
+DRAM on Apple Silicon. `domains` breaks it down.
 
-       $ sudo chmod o+r /sys/class/powercap/intel-rapl:0/energy_uj
+Options (`measure/4`):
 
-2. **MSR** – `/dev/cpu/0/msr`. Needs the `msr` module and root
-   (or `CAP_SYS_RAWIO`):
+- `#{repeat => N}`: run the call N times and also report `per_call_joules`.
+  The counters tick about once per millisecond, so calls shorter than that
+  need repeating.
+- `#{baseline => true}`: also measure the machine idling for as long, and
+  report `net_joules`. The counters cover the whole chip, idle power and
+  other programs included.
 
-       $ sudo modprobe msr
-       $ ls /dev/cpu/0/msr
+### Energy per function
 
-If neither can be read, you get `{error, eacces}`, `{error, enoent}` and so on,
-instead of a crash.
+    2> power_rapl_erl:profile(fibonacci, fib, [25]).
+    Result: 75025
+    Source: powercap, total: 0.052114 J in 2113 us
 
-### Usage
+    FUNCTION                                   CALLS    SHARE     ENERGY (J)
+    fibonacci:fib/1                           242785   91.40%       0.047632
+    ...
 
-Erlang:
+Sampling the counters at every function entry and exit cannot work: they
+tick once per millisecond, and nested or recursive calls would count the
+same joules many times. So the call runs twice: once untraced to measure the
+real energy, and once under BEAM `call_time` tracing, which counts every
+call of every function (whatever clause matched, however deep the
+recursion) and the time spent in each one excluding its callees. Each
+function gets the energy in proportion to that time. The result is an
+estimate, and the call must be safe to run twice.
 
-    1> rapl_erl:start_energy_profiling(fibonacci, fib, [4]).
-    Result: 3
-        MODULE  |    FUNCTION   |    ENERGY BEFORE      |     ENERGY AFTER      |     ENERGY CONSUMED
-     fibonacci  |         fib   |     50267.433258      |     50267.451721      |            0.018463
+`energy_profile:profile/4` returns the numbers instead of printing them.
+Options: `modules` (`all` or a list to trace), `top`, plus those of
+`measure/4`.
 
-    2> rapl_erl:measure(fibonacci, fib, [25]).
-    {ok,#{result => 75025,time_us => 2113,energy_before => 50268.1,
-          energy_after => 50268.13,energy_joules => 0.03}}
+### Measure any stretch of time
 
-Elixir:
+    {ok, S0} = power_rapl_erl:sample(),
+    ... anything, across processes ...
+    {ok, S1} = energy_source:sample(maps:get(source, S0)),
+    energy_source:diff(S0, S1).     %% #{package => J, ...}
 
-    iex(1)> :rapl_erl.start_energy_profiling(Fibonacci, :fib, [4])
+### Configuration
 
-`measure/3` returns the numbers instead of printing them. RAPL counters update
-about once per millisecond, so very short calls can report `0.0` joules.
+    {power_rapl_erl, [{sources, [perf, powercap]}]}
+
+sets which sources are tried and in which order. Any module exporting
+`read/0 -> {ok, [{Domain, Socket, Joules, WrapAroundJoules}]} | {error, Reason}`
+can be listed too, for example a reader for an external power meter.
+
+### Elixir
+
+    iex> :power_rapl_erl.measure(Fibonacci, :fib, [30])
+    iex> :power_rapl_erl.profile(Fibonacci, :fib, [25])

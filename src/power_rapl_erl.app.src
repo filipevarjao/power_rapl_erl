@@ -1,13 +1,15 @@
 {application, power_rapl_erl,
- [{description, "Energy profiling for Erlang and Elixir using Intel RAPL"},
-  {vsn, "0.2.0"},
+ [{description, "Energy profiling for Erlang and Elixir (RAPL on Linux, IOReport on macOS)"},
+  {vsn, "0.3.0"},
   {registered, []},
   {applications,
    [kernel,
     stdlib
    ]},
+  %% {sources, [powercap, perf, msr]} overrides the order in which the
+  %% energy sources are tried (see energy_source).
   {env, []},
-  {modules, [power_rapl_erl, rapl_erl, rapl_nif]},
+  {modules, [power_rapl_erl, rapl_erl, rapl_nif, energy_source, energy_powercap, energy_profile]},
 
   {licenses, ["Apache-2.0"]},
   {links, []}
