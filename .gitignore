@@ -18,3 +18,7 @@ rel/example_project
 *.so
 *.dll
 *.exe
+
+# Build output
+_build
+priv

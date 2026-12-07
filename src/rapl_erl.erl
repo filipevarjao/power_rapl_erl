@@ -1,49 +1,77 @@
 -module(rapl_erl).
--export([start_energy_profiling/3, start/3, check/6, bin_to_num/1, reload/0,
-  print_h/0, print_r/5]).
+-moduledoc "Measures the CPU energy consumed while running a function.".
 
--import(rapl_nif, [read_rapl/0]).
+-export([start_energy_profiling/3, start/3, measure/3,
+         print_h/0, print_r/5]).
 
+-doc """
+Runs `apply(M, F, A)` in a new process and prints the energy it consumed.
+""".
+-spec start_energy_profiling(module(), atom(), [term()]) -> pid().
 start_energy_profiling(M, F, A) ->
-  spawn(fun() -> start(M, F, A) end).
+    spawn(fun() -> start(M, F, A) end).
 
+-doc "Runs `apply(M, F, A)` in the calling process and prints the energy table.".
+-spec start(module(), atom(), [term()]) -> ok | {error, atom()}.
 start(M, F, A) ->
-  Eb = list_to_binary(read_rapl()),
-  {_, Result} = timer:tc(M, F, A),
-  Ea = list_to_binary(read_rapl()),
+    case measure(M, F, A) of
+        {ok, #{result := Result, energy_before := Eb,
+               energy_after := Ea, energy_joules := Er}} ->
+            io:format("Result: ~p~n", [Result]),
+            print_h(),
+            print_r(M, F, fmt(Eb), fmt(Ea), fmt(Er));
+        {error, Reason} = Error ->
+            io:format("power_rapl_erl: cannot read RAPL energy counter: ~p~n",
+                      [Reason]),
+            Error
+    end.
 
-  check(M, F, A, Result, Eb, Ea).
+-doc """
+Runs `apply(M, F, A)` and returns its result with the energy used, in joules,
+and the time taken, in microseconds.
 
-check(M, F, A, Result, Eb, Ea) ->
-  case Eb =:= Ea of
-    false ->
-      R = bin_to_num(Ea) - bin_to_num(Eb),
-      Er = io_lib:format("~.6f",[R]),
-      io:format("Result: ~p~n", [Result]),
-      print_h(),
-      print_r(M, F, Eb, Ea, Er);
-    true ->
-      reload(),
-      start_energy_profiling(M, F, A)
-  end.
+RAPL counters update roughly every millisecond, so very short calls can show
+0.0 J.
+""".
+-spec measure(module(), atom(), [term()]) ->
+          {ok, #{result := term(), time_us := non_neg_integer(),
+                 energy_before := float(), energy_after := float(),
+                 energy_joules := float()}}
+          | {error, atom()}.
+measure(M, F, A) ->
+    case rapl_nif:read_rapl() of
+        {ok, Eb, Range} ->
+            {Time, Result} = timer:tc(M, F, A),
+            case rapl_nif:read_rapl() of
+                {ok, Ea, _} ->
+                    {ok, #{result => Result,
+                           time_us => Time,
+                           energy_before => Eb,
+                           energy_after => Ea,
+                           energy_joules => consumed(Eb, Ea, Range)}};
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
 
-reload() ->
-  code:purge(?MODULE),
-  compile:file(?MODULE),
-  code:load_file(?MODULE).
+%% The hardware counter wraps around to zero once it reaches Range.
+consumed(Eb, Ea, _Range) when Ea >= Eb -> Ea - Eb;
+consumed(Eb, Ea, Range) when Range > 0 -> Range - Eb + Ea;
+consumed(_Eb, _Ea, _Range) -> 0.0.
 
+fmt(Float) ->
+    io_lib:format("~.6f", [Float]).
+
+-doc false.
 print_h() ->
-  H = ["MODULE", "FUNCTION", "ENERGY BEFORE", "ENERGY AFTER", "ENERGY CONSUMED"],
-  Format = "~10s\t|~12s\t|~17s\t|~17s\t|~20s\r\n",
-  io:format(Format, H).
+    H = ["MODULE", "FUNCTION", "ENERGY BEFORE", "ENERGY AFTER", "ENERGY CONSUMED"],
+    io:format(format(), H).
 
-print_r(_M, _F, _Eb, _Ea, _Er) ->
-  Format = "~10s\t|~12s\t|~17s\t|~17s\t|~20s\r\n",
-  io:format(Format, [_M, _F, _Eb, _Ea, _Er]).
+-doc false.
+print_r(M, F, Eb, Ea, Er) ->
+    io:format(format(), [M, F, Eb, Ea, Er]).
 
-bin_to_num(Bin) ->
-  N = binary_to_list(Bin),
-  case string:to_float(N) of
-    {error,no_float} -> list_to_integer(N);
-    {F,_Rest} -> F
-  end.
+format() ->
+    "~10s\t|~12s\t|~17s\t|~17s\t|~20s\r\n".
